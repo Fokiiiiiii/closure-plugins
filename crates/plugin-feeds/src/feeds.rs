@@ -59,7 +59,7 @@ pub struct Feeds {
     rsshub: Option<String>,
     /// The Twitch app, when the operator set one up.
     twitch: Option<Twitch>,
-    /// What was read, and when. Kept for half an interval; one entry per feed watched.
+    /// What was read, and when. Kept for half an interval; one entry per feed read lately.
     cache: Mutex<Cache>,
     bucket: Mutex<Bucket>,
 }
@@ -143,8 +143,18 @@ impl Feeds {
             _ => source.read(&*self.http, target).await,
         };
         let items = read.map_err(|error| FetchError::Failed(format!("{error:#}")))?;
-        lock(&self.cache).insert(key, (now, items.clone()));
+        let mut cache = lock(&self.cache);
+        // A read that is no longer fresh is never answered from again; what is not watched any
+        // more goes with it.
+        cache.retain(|_, (read_at, _)| now.saturating_sub(*read_at) < fresh_for);
+        cache.insert(key, (now, items.clone()));
         Ok(items)
+    }
+
+    /// How many feeds are kept read.
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> usize {
+        lock(&self.cache).len()
     }
 }
 

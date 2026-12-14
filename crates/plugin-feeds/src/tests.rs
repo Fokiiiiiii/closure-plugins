@@ -527,3 +527,24 @@ fn command_descriptions_fit_what_discord_accepts() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_feed_that_is_not_read_any_more_is_not_kept() {
+    let fake = fake(&["a"]);
+    let feeds = feeds(&fake);
+    let later = feeds.interval_secs();
+    feeds
+        .latest(0, Kind::YouTube, "UC_aaaaaaaaaaaaaaaaaaaaaa")
+        .await
+        .unwrap();
+    feeds
+        .latest(1, Kind::YouTube, "UC_bbbbbbbbbbbbbbbbbbbbbb")
+        .await
+        .unwrap();
+    assert_eq!(feeds.kept(), 2);
+    feeds
+        .latest(later, Kind::YouTube, "UC_cccccccccccccccccccccc")
+        .await
+        .unwrap();
+    assert_eq!(feeds.kept(), 1);
+}
