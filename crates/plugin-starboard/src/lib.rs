@@ -98,7 +98,8 @@ impl std::fmt::Debug for Locks {
 }
 
 /// The post of `source`, when it has one: kept as a score, a row for each starred message that
-/// costs the same however many there are.
+/// costs the same however many there are. Most messages edited or deleted were never starred, and
+/// for those the board is not read.
 async fn posted_of(
     ctx: &EventContext,
     source: MessageId,
@@ -109,6 +110,9 @@ async fn posted_of(
         .score(POSTS, source.get())
         .await
         .map_err(|e| stored(&e))?;
+    let Some(post) = u64::try_from(post).ok().filter(|post| *post > 0) else {
+        return Ok(None);
+    };
     // The board the post was made on, kept with it: a post is managed where it is, whatever the
     // setting says now. Posts made before this was kept are taken to be on the board of now.
     let made_on = ctx
@@ -116,16 +120,13 @@ async fn posted_of(
         .score(BOARDS, source.get())
         .await
         .map_err(|e| stored(&e))?;
-    Ok(u64::try_from(post)
-        .ok()
-        .filter(|post| *post > 0)
-        .map(|post| Posted {
-            board: u64::try_from(made_on)
-                .ok()
-                .filter(|board| *board > 0)
-                .unwrap_or_else(|| board.get()),
-            post,
-        }))
+    Ok(Some(Posted {
+        board: u64::try_from(made_on)
+            .ok()
+            .filter(|board| *board > 0)
+            .unwrap_or_else(|| board.get()),
+        post,
+    }))
 }
 
 async fn forget(ctx: &EventContext, source: MessageId) -> Result<(), ModuleError> {
