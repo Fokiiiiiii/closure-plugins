@@ -50,6 +50,10 @@ struct Giveaway {
     /// same winners and not for a new draw.
     #[serde(default)]
     drawn: Option<Vec<u64>>,
+    /// The messages of the winners sent so far, when there are several: a telling that failed
+    /// goes on from the first one that was not sent, and nobody is told twice.
+    #[serde(default)]
+    sent_messages: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -244,9 +248,10 @@ async fn finish(
     } else {
         "giveaway-won"
     };
-    let mut untold = false;
-    // As many messages as the winners need, the first with the words.
-    for (at, names) in winners.chunks(NAMES_PER_MESSAGE).enumerate() {
+    // As many messages as the winners need, the first with the words. An end that failed to tell
+    // them goes on from where it stopped.
+    let sent = if redraw { 0 } else { giveaway.sent_messages };
+    for (at, names) in winners.chunks(NAMES_PER_MESSAGE).enumerate().skip(sent) {
         let text = if at == 0 {
             ctx.t_in(
                 ctx.locale,
@@ -276,14 +281,19 @@ async fn finish(
             .await;
         if let Err(error) = told {
             tracing::debug!(?error, "the winners of a giveaway were not announced");
-            untold = true;
+            // Done once they were told: a telling that failed is tried again, for the same
+            // winners, from this message on.
+            if !redraw {
+                giveaway.sent_messages = at;
+                ctx.store()
+                    .set(&key, &giveaway)
+                    .await
+                    .map_err(|e| stored(&e))?;
+                return Err(ModuleError::other(
+                    "the winners of a giveaway were not told",
+                ));
+            }
         }
-    }
-    // Done once they were told: a telling that failed is tried again, for the same winners.
-    if untold && !redraw {
-        return Err(ModuleError::other(
-            "the winners of a giveaway were not told",
-        ));
     }
     mark_announced(ctx, &key, &mut giveaway, redraw).await?;
     Ok(Finish::Drawn)
@@ -352,6 +362,7 @@ async fn start(cx: CommandCx, args: Start) -> Result<(), UserError> {
         ended: false,
         announced: false,
         drawn: None,
+        sent_messages: 0,
     };
     let text = ctx.t_in(
         ctx.locale,

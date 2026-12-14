@@ -125,6 +125,7 @@ async fn the_button_enters_and_a_second_press_leaves() {
         ended: false,
         announced: false,
         drawn: None,
+        sent_messages: 0,
     };
     harness.store().set("g:900", &record).await.unwrap();
     let click = |user: u64| Click::new("giveaway:join:*").user(user);
@@ -230,6 +231,37 @@ async fn a_giveaway_of_many_winners_tells_them_in_as_many_messages_as_they_need(
 }
 
 #[tokio::test]
+async fn a_telling_in_many_messages_that_failed_goes_on_and_tells_nobody_twice() {
+    let harness = harness();
+    harness
+        .invoke(start("a prize", "1m").option("winners", CommandOptionValue::Integer(120)))
+        .await
+        .unwrap();
+    for user in 1..=300_u64 {
+        enter(&harness, 1, user).await;
+    }
+    // The edit of the message, the first 50 names, then the second 50 fail.
+    harness
+        .api()
+        .fail_nth(3, closure_core::error::DiscordError::Fatal("down".into()));
+    harness.advance(Duration::from_secs(61));
+    let first = harness.run_due_jobs().await;
+    assert!(first.iter().any(Result::is_err), "{first:?}");
+    for _ in 0..3 {
+        harness.advance(Duration::from_secs(600));
+        harness.run_due_jobs().await;
+    }
+    let told = announced(&harness);
+    assert_eq!(told.len(), 3, "50, 50 and 20 names, each message once");
+    let mut all: Vec<u64> = told.iter().flat_map(|(_, users)| users.clone()).collect();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 120, "each winner once");
+    let stored: Giveaway = harness.store().get("g:1").await.unwrap().unwrap();
+    assert!(stored.announced);
+}
+
+#[tokio::test]
 async fn nobody_entering_is_said_and_a_giveaway_can_be_ended_and_redrawn_by_hand() {
     let harness = harness();
     harness.invoke(start("p", "1d")).await.unwrap();
@@ -318,6 +350,7 @@ async fn the_shown_count_is_the_entries_even_when_a_kept_counter_has_drifted() {
         ended: false,
         announced: false,
         drawn: None,
+        sent_messages: 0,
     };
     harness.store().set("g:900", &record).await.unwrap();
     harness.store().score_add("n-900", 0_u64, 99).await.unwrap();
@@ -342,6 +375,7 @@ async fn joining_writes_no_counter_beside_the_entries() {
         ended: false,
         announced: false,
         drawn: None,
+        sent_messages: 0,
     };
     harness.store().set("g:900", &record).await.unwrap();
     enter(&harness, 900, 70).await;
