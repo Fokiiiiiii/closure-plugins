@@ -34,3 +34,21 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  # The lockfile pins a commit of closure; this job builds the plugins on closure's newest main,
+  # so a change there that breaks a plugin shows here before the pin is moved.
+  closure-main:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci-closure-main
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo update -p closure-core
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace

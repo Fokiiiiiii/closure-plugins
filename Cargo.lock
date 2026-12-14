@@ -106,7 +106,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "closure-core"
 version = "0.1.0"
-source = "git+https://github.com/Fokiiiiiii/closure#2f10dd9fa70de723b320a351692f5e4c3f927c4c"
+source = "git+https://github.com/Fokiiiiiii/closure#2c0e9dcbc2855e5f159e75aa23c3f1b728ef49d5"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -126,7 +126,7 @@ dependencies = [
 [[package]]
 name = "closure-i18n"
 version = "0.1.0"
-source = "git+https://github.com/Fokiiiiiii/closure#2f10dd9fa70de723b320a351692f5e4c3f927c4c"
+source = "git+https://github.com/Fokiiiiiii/closure#2c0e9dcbc2855e5f159e75aa23c3f1b728ef49d5"
 dependencies = [
  "closure-core",
  "fluent-bundle",
@@ -156,7 +156,7 @@ dependencies = [
 [[package]]
 name = "closure-sdk"
 version = "0.1.0"
-source = "git+https://github.com/Fokiiiiiii/closure#2f10dd9fa70de723b320a351692f5e4c3f927c4c"
+source = "git+https://github.com/Fokiiiiiii/closure#2c0e9dcbc2855e5f159e75aa23c3f1b728ef49d5"
 dependencies = [
  "async-trait",
  "closure-core",
@@ -174,7 +174,7 @@ dependencies = [
 [[package]]
 name = "closure-sdk-macros"
 version = "0.1.0"
-source = "git+https://github.com/Fokiiiiiii/closure#2f10dd9fa70de723b320a351692f5e4c3f927c4c"
+source = "git+https://github.com/Fokiiiiiii/closure#2c0e9dcbc2855e5f159e75aa23c3f1b728ef49d5"
 dependencies = [
  "proc-macro2",
  "quote",
