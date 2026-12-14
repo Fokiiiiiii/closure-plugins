@@ -376,26 +376,43 @@ fn extension_of(url: &str) -> &str {
     }
 }
 
+/// The pictures of a unit read at once.
+const PICTURES_AT_ONCE: usize = 4;
+
 /// The pictures of a unit as files, and the address of its video, which is posted as a link.
 /// `fetched` is the bytes of pictures taken for the answer so far, and no more than
-/// `MAX_FETCHED_BYTES` are taken in all.
+/// `MAX_FETCHED_BYTES` are taken in all. The pictures are read a few at a time, in order.
 async fn attachments(
     fetch: &dyn Get,
     unit: &Unit,
     fetched: &mut usize,
 ) -> (Vec<FileUpload>, Option<String>) {
+    // A picture larger than a message takes is left out anyway, so none is read past that.
+    let each = MAX_FILES_BYTES.min(MAX_FETCHED_BYTES.saturating_sub(*fetched));
     let mut files = Vec::new();
-    for (at, url) in unit.photos.iter().enumerate() {
-        let room = MAX_FETCHED_BYTES.saturating_sub(*fetched);
-        match fetch.get_media(url, room, unit.referer).await {
-            Ok(data) => {
-                *fetched += data.len();
-                files.push(FileUpload {
-                    filename: format!("photo-{}.{}", at + 1, extension_of(url)),
-                    data,
-                });
+    for (group, urls) in unit.photos.chunks(PICTURES_AT_ONCE).enumerate() {
+        let reads = urls
+            .iter()
+            .map(|url| fetch.get_media(url, each, unit.referer));
+        let results = futures_util::future::join_all(reads).await;
+        for (offset, (url, result)) in urls.iter().zip(results).enumerate() {
+            match result {
+                Ok(data) if data.len() <= MAX_FETCHED_BYTES.saturating_sub(*fetched) => {
+                    *fetched += data.len();
+                    files.push(FileUpload {
+                        filename: format!(
+                            "photo-{}.{}",
+                            group * PICTURES_AT_ONCE + offset + 1,
+                            extension_of(url)
+                        ),
+                        data,
+                    });
+                }
+                Ok(_) => {
+                    tracing::warn!("a picture is past the bytes an answer takes; not attached");
+                }
+                Err(error) => tracing::warn!(%error, "a picture is not attached"),
             }
-            Err(error) => tracing::warn!(%error, "a picture is not attached"),
         }
     }
     // A video is not downloaded: its address at the video servers of X is the link, and Discord
@@ -524,8 +541,11 @@ fn buttons(
 )]
 /// What one message may ask of the network, in calls and in time.
 const EVENT_CALLS: usize = 30;
-// Under the 10 seconds a handler has by default, so the answer is cut short by this and not by the host.
-const EVENT_TIME: std::time::Duration = std::time::Duration::from_secs(8);
+/// The network calls of one message end this long after it came. The rest of the 10 seconds a
+/// handler has by default is left to post the answer: an answer is cut short in what it reads,
+/// never halfway through being posted, where its first messages would stay without the button that
+/// takes them away.
+const EVENT_TIME: std::time::Duration = std::time::Duration::from_secs(6);
 
 async fn on_message(
     http: Arc<dyn Http>,
@@ -536,18 +556,9 @@ async fn on_message(
 ) -> Result<Flow, ModuleError> {
     // A message with many links, or a long thread of quotes, gets a part of the network and of the
     // time, not all it asks for: the handler's own limit is not met by waiting on the calls.
-    let budget = Budget::with_http(&*http, EVENT_CALLS);
-    if let Ok(result) = tokio::time::timeout(
-        EVENT_TIME,
-        expand(&budget, &translator, &providers, ctx, event),
-    )
-    .await
-    {
-        result
-    } else {
-        tracing::debug!("a message took too long to expand; it is left alone");
-        Ok(Flow::Continue)
-    }
+    let budget =
+        Budget::with_http(&*http, EVENT_CALLS).until(tokio::time::Instant::now() + EVENT_TIME);
+    expand(&budget, &translator, &providers, ctx, event).await
 }
 
 #[allow(
@@ -775,7 +786,8 @@ async fn translate_click(
     let to = cx.locale().tag();
     // The same share of the network and of the time as a message gets: a thread of quotes does not
     // use up the handler.
-    let budget = Budget::with_http(&*http, EVENT_CALLS);
+    let budget =
+        Budget::with_http(&*http, EVENT_CALLS).until(tokio::time::Instant::now() + EVENT_TIME);
     let work = async {
         let mut posts: Vec<Post> = Vec::new();
         for id in ids {
@@ -810,9 +822,8 @@ async fn translate_click(
         }
         Ok::<_, UserError>(embeds)
     };
-    let embeds = tokio::time::timeout(EVENT_TIME, work)
-        .await
-        .map_err(|_| failed())??;
+    // The posts translated by the deadline are told; the ones after it are left out.
+    let embeds = work.await?;
     if embeds.is_empty() {
         return Err(failed());
     }

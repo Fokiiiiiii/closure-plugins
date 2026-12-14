@@ -28,6 +28,7 @@ plugin-feeds = { path = "crates/plugin-feeds" }
 
 anyhow = "1"
 fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 async-trait = "0.1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }

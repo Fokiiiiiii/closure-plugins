@@ -29,7 +29,7 @@ twilight-model.workspace = true
 twilight-util.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

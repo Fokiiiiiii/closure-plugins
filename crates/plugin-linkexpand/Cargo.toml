@@ -13,6 +13,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 closure-core.workspace = true
 closure-sdk.workspace = true
+futures-util.workspace = true
 plugin-kit.workspace = true
 regex.workspace = true
 serde.workspace = true
@@ -24,6 +25,7 @@ twilight-util.workspace = true
 
 [dev-dependencies]
 closure-i18n.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

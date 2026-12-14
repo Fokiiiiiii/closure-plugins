@@ -1462,6 +1462,45 @@ async fn a_pixiv_artwork_is_expanded_with_its_pages_fetched_with_the_pixiv_refer
     );
 }
 
+/// Pixiv's JSON at once, and pictures that take a minute each.
+struct SlowPictures(Arc<PixivService>);
+
+#[async_trait]
+impl Get for SlowPictures {
+    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+        self.0.get(url).await
+    }
+
+    async fn get_media(&self, url: &str, max: usize, referer: Option<&str>) -> Result<Vec<u8>> {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        self.0.get_media(url, max, referer).await
+    }
+}
+
+#[async_trait]
+impl plugin_kit::net::Post for SlowPictures {
+    async fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<Vec<u8>> {
+        self.0.post_json(url, headers, body).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pictures_that_take_too_long_are_left_out_and_the_answer_is_still_posted_whole() {
+    let harness = harness_with(Arc::new(SlowPictures(pixiv_service())), Translator::free());
+    harness.set_config(json!({"auto_translate": false}));
+    say(&harness, "https://www.pixiv.net/artworks/101").await;
+    let all = posted(&harness);
+    assert_eq!(all.len(), 1);
+    assert!(all[0].files.is_empty());
+    // The delete button is on the answer.
+    assert!(!all[0].components.is_empty());
+}
+
 #[tokio::test]
 async fn a_pixiv_artwork_the_service_refuses_is_left_alone() {
     let harness = harness_with(pixiv_service(), Translator::free());

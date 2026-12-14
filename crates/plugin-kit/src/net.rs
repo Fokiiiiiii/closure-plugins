@@ -91,10 +91,12 @@ impl std::fmt::Display for HttpStatus {
 impl std::error::Error for HttpStatus {}
 
 /// The calls one event may make to the network: a post with a long thread of quotes
-/// cannot hold the handler for as long as it takes to follow all.
+/// cannot hold the handler for as long as it takes to follow all. With a deadline, a call is cut
+/// short there and none is made after it, so what was read by then can still be used.
 pub struct Budget<'a> {
     inner: Inner<'a>,
     left: std::sync::atomic::AtomicUsize,
+    deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +117,7 @@ impl<'a> Budget<'a> {
         Self {
             inner: Inner::Get(inner),
             left: std::sync::atomic::AtomicUsize::new(calls),
+            deadline: None,
         }
     }
 
@@ -124,7 +127,30 @@ impl<'a> Budget<'a> {
         Self {
             inner: Inner::Http(inner),
             left: std::sync::atomic::AtomicUsize::new(calls),
+            deadline: None,
         }
+    }
+
+    /// The same budget, whose calls end at `deadline`.
+    #[must_use]
+    pub fn until(self, deadline: tokio::time::Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..self
+        }
+    }
+
+    /// `call`, cut short at the deadline.
+    async fn within<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
+        let Some(deadline) = self.deadline else {
+            return call.await;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the time this event may take is used up");
+        }
+        tokio::time::timeout_at(deadline, call)
+            .await
+            .map_err(|_| anyhow::anyhow!("the time this event may take is used up"))?
     }
 
     fn get_inner(&self) -> &dyn Get {
@@ -149,22 +175,24 @@ impl<'a> Budget<'a> {
 impl Get for Budget<'_> {
     async fn get(&self, url: &str) -> Result<Vec<u8>> {
         self.spend()?;
-        self.get_inner().get(url).await
+        self.within(self.get_inner().get(url)).await
     }
 
     async fn get_large(&self, url: &str, max: usize) -> Result<Vec<u8>> {
         self.spend()?;
-        self.get_inner().get_large(url, max).await
+        self.within(self.get_inner().get_large(url, max)).await
     }
 
     async fn get_media(&self, url: &str, max: usize, referer: Option<&str>) -> Result<Vec<u8>> {
         self.spend()?;
-        self.get_inner().get_media(url, max, referer).await
+        self.within(self.get_inner().get_media(url, max, referer))
+            .await
     }
 
     async fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
         self.spend()?;
-        self.get_inner().get_with_headers(url, headers).await
+        self.within(self.get_inner().get_with_headers(url, headers))
+            .await
     }
 }
 
@@ -180,7 +208,7 @@ impl Post for Budget<'_> {
             bail!("this budget has no POST");
         };
         self.spend()?;
-        http.post_json(url, headers, body).await
+        self.within(http.post_json(url, headers, body)).await
     }
 }
 
@@ -329,6 +357,28 @@ mod budget_tests {
         assert!(budget.get_large("b", 10).await.is_ok());
         assert!(budget.get("c").await.is_err());
         assert_eq!(inner.0.load(Ordering::Relaxed), 2);
+    }
+
+    struct Slow;
+
+    #[async_trait]
+    impl Get for Slow {
+        async fn get(&self, _url: &str) -> Result<Vec<u8>> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_with_a_deadline_cuts_a_call_short_there_and_makes_none_after() {
+        let start = tokio::time::Instant::now();
+        let budget = Budget::new(&Slow, 5).until(start + std::time::Duration::from_secs(3));
+        assert!(budget.get("a").await.is_err());
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(3));
+        let inner = Counting(AtomicUsize::new(0));
+        let late = Budget::new(&inner, 5).until(tokio::time::Instant::now());
+        assert!(late.get("b").await.is_err());
+        assert_eq!(inner.0.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

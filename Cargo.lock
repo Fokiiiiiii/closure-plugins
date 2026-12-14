@@ -907,6 +907,7 @@ dependencies = [
  "closure-core",
  "closure-i18n",
  "closure-sdk",
+ "futures-util",
  "plugin-kit",
  "regex",
  "serde",
