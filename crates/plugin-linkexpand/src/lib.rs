@@ -26,7 +26,7 @@ use closure_core::module::EventContext;
 use closure_core::subscription::Flow;
 use closure_sdk::ui::{self, CustomId};
 use closure_sdk::{
-    Args, ComponentCx, CoreError, Intents, InteractionReply, Locale, ModuleBuilder, SdkModule,
+    Args, ComponentCx, CoreError, Intents, InteractionReply, ModuleBuilder, SdkModule,
     Subscription, UserError,
 };
 use plugin_kit::net::Http;
@@ -58,7 +58,9 @@ pub struct LinkexpandSettings {
     pub proxies: BTreeMap<String, String>,
 }
 
+#[cfg(test)]
 const EN: &str = include_str!("../locales/en.ftl");
+#[cfg(test)]
 const JA: &str = include_str!("../locales/ja.ftl");
 /// The most characters of the text of one post.
 const QUOTE_CHARS: usize = 1200;
@@ -968,8 +970,7 @@ pub(crate) fn builder_with_sites(
                 translate_click(Arc::clone(&fetch), Arc::clone(&translator), cx)
             })
             .component("delete", delete_click)
-            .catalog(Locale::En, EN)
-            .catalog(Locale::Ja, JA)
+            .catalogs(closure_sdk::catalogs!())
             .enabled_by_default(),
     )
 }

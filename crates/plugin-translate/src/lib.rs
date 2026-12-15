@@ -6,14 +6,16 @@
 use std::sync::Arc;
 
 use closure_sdk::{
-    ContextCommand, ContextCx, CoreError, InteractionReply, Level, Locale, ModuleBuilder,
-    PermissionSpec, SdkModule, UserError,
+    ContextCommand, ContextCx, CoreError, InteractionReply, Level, ModuleBuilder, PermissionSpec,
+    SdkModule, UserError,
 };
 use plugin_kit::net::{Fetcher, Http};
 use plugin_kit::translate::MAX_CHARS;
 use plugin_kit::translator::Translator;
 
+#[cfg(test)]
 const EN: &str = include_str!("../locales/en.ftl");
+#[cfg(test)]
 const JA: &str = include_str!("../locales/ja.ftl");
 
 async fn translate_message(
@@ -80,8 +82,7 @@ pub fn builder_with(
                         translate_message(Arc::clone(&http), Arc::clone(&translator), cx)
                     }),
             )
-            .catalog(Locale::En, EN)
-            .catalog(Locale::Ja, JA)
+            .catalogs(closure_sdk::catalogs!())
             .enabled_by_default(),
     )
 }

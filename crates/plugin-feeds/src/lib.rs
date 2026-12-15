@@ -21,7 +21,7 @@ mod tests;
 use std::sync::Arc;
 
 use closure_sdk::{
-    Capability, Command, CoreError, Level, Locale, ModuleBuilder, PermissionSpec, SdkModule,
+    Capability, Command, CoreError, Level, ModuleBuilder, PermissionSpec, SdkModule,
 };
 use plugin_kit::net::Fetcher;
 
@@ -30,7 +30,9 @@ use crate::feeds::Feeds;
 use crate::poll::POLL;
 use crate::twitch::TwitchCredentials;
 
+#[cfg(test)]
 const EN: &str = include_str!("../locales/en.ftl");
+#[cfg(test)]
 const JA: &str = include_str!("../locales/ja.ftl");
 const PERMISSION: &str = "feeds.manage";
 
@@ -94,8 +96,7 @@ pub fn builder_with(feeds: &Arc<Feeds>) -> Result<ModuleBuilder, CoreError> {
                 ],
             )
             .job(POLL, move |cx| poll::poll(Arc::clone(&poll_feeds), cx))
-            .catalog(Locale::En, EN)
-            .catalog(Locale::Ja, JA),
+            .catalogs(closure_sdk::catalogs!()),
     )
 }
 

@@ -16,7 +16,7 @@ use closure_core::event::{ChannelId, Event, EventKind, GuildId, MessageId, UserI
 use closure_core::locale::Args;
 use closure_core::module::EventContext;
 use closure_core::subscription::Flow;
-use closure_sdk::{CoreError, Intents, Locale, ModuleBuilder, SdkModule, Subscription};
+use closure_sdk::{CoreError, Intents, ModuleBuilder, SdkModule, Subscription};
 use plugin_kit::{Quoted, quote_embed};
 use serde::Deserialize;
 use serde_json::json;
@@ -27,7 +27,9 @@ use twilight_util::permission_calculator::PermissionCalculator;
 
 use crate::rules::Step;
 
+#[cfg(test)]
 const EN: &str = include_str!("../locales/en.ftl");
+#[cfg(test)]
 const JA: &str = include_str!("../locales/ja.ftl");
 /// The most characters of a quoted text.
 const QUOTE_CHARS: usize = 2400;
@@ -566,8 +568,7 @@ pub fn builder() -> Result<ModuleBuilder, CoreError> {
             .on(Subscription::new(EventKind::MessageUpdated), move |ctx, event| {
                 on_source_change(Arc::clone(&locks), ctx, event)
             })
-            .catalog(Locale::En, EN)
-            .catalog(Locale::Ja, JA),
+            .catalogs(closure_sdk::catalogs!()),
     )
 }
 

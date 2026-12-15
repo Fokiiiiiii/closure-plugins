@@ -13,13 +13,15 @@ use closure_core::storage::{Expect, StorageError};
 use closure_sdk::ui::{self, CustomId};
 use closure_sdk::{
     Args, Command, CommandArgs, CommandCx, ComponentCx, CoreError, EmbedBuilder, InteractionReply,
-    JobCx, Level, Locale, ModuleBuilder, PermissionSpec, SdkModule, UserError,
+    JobCx, Level, ModuleBuilder, PermissionSpec, SdkModule, UserError,
 };
 use serde::{Deserialize, Serialize};
 use twilight_model::channel::message::component::ButtonStyle;
 use twilight_model::channel::message::{Component, Embed};
 
+#[cfg(test)]
 const EN: &str = include_str!("../locales/en.ftl");
+#[cfg(test)]
 const JA: &str = include_str!("../locales/ja.ftl");
 const END: &str = "end";
 const MIN_SECONDS: i64 = 60;
@@ -534,8 +536,7 @@ pub fn builder() -> Result<ModuleBuilder, CoreError> {
             )
             .component("join", join)
             .job(END, end_job)
-            .catalog(Locale::En, EN)
-            .catalog(Locale::Ja, JA),
+            .catalogs(closure_sdk::catalogs!()),
     )
 }
 

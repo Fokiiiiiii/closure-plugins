@@ -23,7 +23,7 @@ use closure_core::subscription::Flow;
 use closure_sdk::ui::{self, CustomId};
 use closure_sdk::{
     Args, Command, CommandArgs, CommandCx, ComponentCx, CoreError, Cx, Intents, InteractionRef,
-    InteractionReply, JobCx, Level, Locale, ModalCx, ModuleBuilder, PermissionSpec, SdkModule,
+    InteractionReply, JobCx, Level, ModalCx, ModuleBuilder, PermissionSpec, SdkModule,
     SubcommandGroup, Subscription, UserError,
 };
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,9 @@ use twilight_model::channel::message::component::ButtonStyle;
 use twilight_model::channel::message::{Component, Embed};
 use twilight_model::guild::Permissions;
 
+#[cfg(test)]
 const EN: &str = include_str!("../locales/en.ftl");
+#[cfg(test)]
 const JA: &str = include_str!("../locales/ja.ftl");
 /// The job that closes a ticket nobody writes in.
 const IDLE: &str = "idle";
@@ -11209,8 +11211,7 @@ pub fn builder() -> Result<ModuleBuilder, CoreError> {
             .job(CLOSE_REQUEST_TIMEOUT, close_request_timeout_job)
             .dynamic_command_aliases(tags::dynamic_command_aliases)
             .dynamic_command_alias(tags::dynamic_command_alias)
-            .catalog(Locale::En, EN)
-            .catalog(Locale::Ja, JA),
+            .catalogs(closure_sdk::catalogs!()),
     )
 }
 

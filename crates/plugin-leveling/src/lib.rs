@@ -17,14 +17,16 @@ use closure_core::module::EventContext;
 use closure_core::subscription::Flow;
 use closure_sdk::{
     Args, Command, CommandArgs, CommandCx, CoreError, EmbedBuilder, Intents, InteractionReply,
-    Level, Locale, ModuleBuilder, PermissionSpec, SdkModule, Subscription, UserError,
+    Level, ModuleBuilder, PermissionSpec, SdkModule, Subscription, UserError,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::rules::{Curve, Progress, bar, grouped, progress};
 
+#[cfg(test)]
 const EN: &str = include_str!("../locales/en.ftl");
+#[cfg(test)]
 const JA: &str = include_str!("../locales/ja.ftl");
 /// The most experience one member can have: far past any level that matters.
 const MAX_TOTAL: i64 = 1_000_000_000;
@@ -918,8 +920,7 @@ pub fn builder() -> Result<ModuleBuilder, CoreError> {
                 move |ctx, event| on_message(Arc::clone(&cooldowns), ctx, event),
             )
             .on(Subscription::new(EventKind::VoiceStateChanged), on_voice)
-            .catalog(Locale::En, EN)
-            .catalog(Locale::Ja, JA),
+            .catalogs(closure_sdk::catalogs!()),
     )
 }
 
