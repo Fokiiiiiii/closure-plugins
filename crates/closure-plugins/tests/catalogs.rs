@@ -1,4 +1,4 @@
-//! Every plugin speaks each language fully, and every message key its code names is in its catalog.
+//! Every plugin speaks each of its languages fully, and every message key its code names is in its catalog.
 //! A key missing from the catalog shows up in Discord or on the dashboard as the raw key.
 
 use std::collections::BTreeSet;
@@ -83,7 +83,8 @@ struct Plugin {
     name: String,
     dir: PathBuf,
     en: String,
-    ja: String,
+    /// Every other language's catalog, by its tag (`ja`, `es`, ...).
+    others: Vec<(String, String)>,
 }
 
 fn plugins() -> Vec<Plugin> {
@@ -93,17 +94,33 @@ fn plugins() -> Vec<Plugin> {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        let (Ok(en), Ok(ja)) = (
-            fs::read_to_string(dir.join("locales/en.ftl")),
-            fs::read_to_string(dir.join("locales/ja.ftl")),
-        ) else {
+        let Ok(en) = fs::read_to_string(dir.join("locales/en.ftl")) else {
             continue;
         };
+        let mut others = Vec::new();
+        if let Ok(files) = fs::read_dir(dir.join("locales")) {
+            for file in files.flatten() {
+                let path = file.path();
+                let Some(tag) = path
+                    .file_stem()
+                    .filter(|_| path.extension().is_some_and(|ext| ext == "ftl"))
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                if tag != "en"
+                    && let Ok(source) = fs::read_to_string(&path)
+                {
+                    others.push((tag, source));
+                }
+            }
+        }
+        others.sort();
         plugins.push(Plugin {
             name: entry.file_name().to_string_lossy().into_owned(),
             dir,
             en,
-            ja,
+            others,
         });
     }
     plugins.sort_by(|a, b| a.name.cmp(&b.name));
@@ -120,17 +137,24 @@ fn the_plugins_with_catalogs_are_found() {
 }
 
 #[test]
-fn every_catalog_has_the_same_messages_in_english_and_japanese() {
+fn every_catalog_has_the_same_messages_in_every_language() {
     for plugin in plugins() {
         let en = catalog_keys(&plugin.en);
-        let ja = catalog_keys(&plugin.ja);
-        let only_en: Vec<_> = en.difference(&ja).collect();
-        let only_ja: Vec<_> = ja.difference(&en).collect();
         assert!(
-            only_en.is_empty() && only_ja.is_empty(),
-            "{}: missing in ja {only_en:?}, missing in en {only_ja:?}",
+            plugin.others.iter().any(|(tag, _)| tag == "ja"),
+            "{}: no Japanese catalog",
             plugin.name
         );
+        for (tag, source) in &plugin.others {
+            let other = catalog_keys(source);
+            let only_en: Vec<_> = en.difference(&other).collect();
+            let only_other: Vec<_> = other.difference(&en).collect();
+            assert!(
+                only_en.is_empty() && only_other.is_empty(),
+                "{}: missing in {tag} {only_en:?}, missing in en {only_other:?}",
+                plugin.name
+            );
+        }
     }
 }
 
