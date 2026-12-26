@@ -74,7 +74,13 @@ fn video(entry: Node) -> Option<Item> {
         .attribute("href")?
         .to_owned();
     let title = text_of(entry, ATOM, "title").unwrap_or_default();
-    Some(Item { id, title, url })
+    let published = text_of(entry, ATOM, "published").and_then(|text| crate::rss::unix_time(&text));
+    Some(Item {
+        id,
+        title,
+        url,
+        published,
+    })
 }
 
 fn text_of(node: Node, namespace: &str, name: &str) -> Option<String> {

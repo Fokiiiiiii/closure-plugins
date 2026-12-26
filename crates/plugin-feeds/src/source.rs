@@ -12,6 +12,8 @@ pub struct Item {
     pub id: String,
     pub title: String,
     pub url: String,
+    /// When it was published, in Unix seconds, where the feed says so.
+    pub published: Option<i64>,
 }
 
 /// The kinds of feed that can be read. A kind without one is not supported yet.

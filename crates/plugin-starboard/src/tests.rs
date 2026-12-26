@@ -383,3 +383,22 @@ async fn the_authors_own_star_is_left_out_however_many_people_reacted() {
         [format!("⭐ **1200** | <#{SOURCE_CHANNEL}>")]
     );
 }
+
+#[test]
+fn a_picture_marked_as_a_spoiler_is_not_shown_uncovered() {
+    let mut source = message(5, 900, 3, "⭐");
+    let file = |name: &str| -> twilight_model::channel::Attachment {
+        serde_json::from_value(serde_json::json!({
+            "id": "1", "filename": name, "size": 1, "content_type": "image/png",
+            "url": format!("https://cdn.example/{name}"), "proxy_url": "https://cdn.example/p",
+        }))
+        .unwrap()
+    };
+    source.attachments = vec![file("SPOILER_ending.png")];
+    assert_eq!(crate::quoted(&source, Id::new(1), "x").image, None);
+    source.attachments.push(file("cat.png"));
+    assert_eq!(
+        crate::quoted(&source, Id::new(1), "x").image.as_deref(),
+        Some("https://cdn.example/cat.png")
+    );
+}

@@ -40,6 +40,10 @@ impl Fake {
         *self.body.lock().unwrap() = feed_xml(ids).into_bytes();
     }
 
+    fn set_body(&self, body: String) {
+        *self.body.lock().unwrap() = body.into_bytes();
+    }
+
     fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
     }
@@ -547,4 +551,43 @@ async fn a_feed_that_is_not_read_any_more_is_not_kept() {
         .await
         .unwrap();
     assert_eq!(feeds.kept(), 1);
+}
+
+#[tokio::test]
+async fn an_old_video_that_moves_up_after_a_deletion_is_not_news() {
+    let fake = fake(&["v15", "v14", "v13"]);
+    let harness = harness(&feeds(&fake));
+    harness.invoke(add(&url())).await.unwrap();
+    harness.run_due_jobs().await;
+    // v14 is deleted at the source, so the list now reaches one older video; v16 is new.
+    fake.set(&["v16", "v15", "v13", "v12"]);
+    run_later(&harness).await;
+    run_later(&harness).await;
+    let sent = posts(&harness);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, watch("v16"));
+}
+
+#[tokio::test]
+async fn after_an_empty_first_read_only_what_is_newer_than_the_subscription_is_posted() {
+    let fake = fake(&[]);
+    let harness = harness(&feeds(&fake));
+    harness.invoke(add(&url())).await.unwrap();
+    harness.run_due_jobs().await;
+    let made = only(&harness).await.created_at;
+    let entry = |id: &str, published: i64| {
+        let published = jiff::Timestamp::from_second(published).unwrap();
+        format!(
+            r#"<entry><yt:videoId>{id}</yt:videoId><title>{id}</title><published>{published}</published><link rel="alternate" href="https://www.youtube.com/watch?v={id}"/></entry>"#
+        )
+    };
+    fake.set_body(format!(
+        r#"<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">{}{}</feed>"#,
+        entry("new", made + 60),
+        entry("old", made - 86_400)
+    ));
+    run_later(&harness).await;
+    let sent = posts(&harness);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, watch("new"));
 }

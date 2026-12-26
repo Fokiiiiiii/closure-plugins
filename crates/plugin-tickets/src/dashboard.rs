@@ -1177,7 +1177,11 @@ async fn ticket_action(
                 )
             });
             match Box::pin(finish(ctx, channel, Some(actor.user), &reason, None)).await {
-                Ok(super::Closed::Done | super::Closed::RatingDmUnconfirmed) => {
+                Ok(
+                    super::Closed::Done
+                    | super::Closed::RatingDmUnconfirmed
+                    | super::Closed::Continues(_),
+                ) => {
                     complete_action(
                         ctx,
                         &receipt_key,

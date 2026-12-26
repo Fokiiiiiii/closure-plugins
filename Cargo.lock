@@ -837,6 +837,7 @@ dependencies = [
  "closure-i18n",
  "closure-sdk",
  "fastrand",
+ "jiff",
  "plugin-kit",
  "roxmltree",
  "serde",

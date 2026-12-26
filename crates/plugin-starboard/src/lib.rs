@@ -275,9 +275,11 @@ fn quoted(message: &Message, guild: GuildId, place: &str) -> Quoted {
             .attachments
             .iter()
             .find(|a| {
-                a.content_type
-                    .as_deref()
-                    .is_some_and(|k| k.starts_with("image/"))
+                // A picture marked as a spoiler would be shown uncovered in an embed.
+                !a.filename.starts_with("SPOILER_")
+                    && a.content_type
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("image/"))
             })
             .map(|a| a.url.clone()),
         jump: format!(

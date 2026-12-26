@@ -1029,14 +1029,15 @@ async fn auto_close(
         return Ok(());
     }
     let reason = ctx.t_in(ctx.locale, reason_key, &Args::new());
-    if let Closed::BusyUntil(until) = Box::pin(finish_if_automation_generation(
-        ctx,
-        channel,
-        ticket.close_generation,
-        expected_generation,
-        &reason,
-    ))
-    .await?
+    if let Closed::BusyUntil(until) | Closed::Continues(until) =
+        Box::pin(finish_if_automation_generation(
+            ctx,
+            channel,
+            ticket.close_generation,
+            expected_generation,
+            &reason,
+        ))
+        .await?
     {
         schedule(ctx, channel, ticket, kind, since, until).await?;
     }

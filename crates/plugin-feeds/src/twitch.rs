@@ -158,6 +158,7 @@ async fn streams(
             url: format!("https://www.twitch.tv/{}", stream.user_login),
             id: stream.id,
             title: stream.title,
+            published: None,
         })
         .collect())
 }
@@ -260,6 +261,7 @@ mod tests {
             id: id.to_owned(),
             title: title.to_owned(),
             url: format!("https://www.twitch.tv/{login}"),
+            published: None,
         }
     }
 

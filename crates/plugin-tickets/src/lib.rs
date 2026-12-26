@@ -645,6 +645,11 @@ struct ClosingJob {
     channel: u64,
     number: i64,
     attempt: i64,
+    /// Who closes the ticket and why, for a close whose transcript is still being read.
+    #[serde(default)]
+    closer: Option<u64>,
+    #[serde(default)]
+    reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3413,13 +3418,24 @@ fn history_index_key(channel: u64, attempt: i64, page: usize) -> String {
     format!("{HISTORY_INDEX_PREFIX}{channel}:{attempt}:{page:04}")
 }
 
-fn transcript_page_ranges(text: &str) -> Vec<(usize, usize)> {
+/// The most messages one page of a transcript holds. What is kept beside the text about each
+/// message has to fit one stored value too, which many short messages would outgrow.
+const HISTORY_PAGE_SPANS: usize = 200;
+
+/// Cuts a transcript into the pages it is stored in. `spans` are in the order of the text.
+fn transcript_page_ranges(text: &str, spans: &[data::TranscriptSpanRange]) -> Vec<(usize, usize)> {
     let mut pages = Vec::new();
     let mut start = 0;
     while start < text.len() {
         let mut end = start.saturating_add(HISTORY_PAGE_BYTES).min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
+        }
+        let first = spans.partition_point(|span| span.end <= start);
+        if let Some(beyond) = spans.get(first + HISTORY_PAGE_SPANS)
+            && beyond.start > start
+        {
+            end = end.min(beyond.start);
         }
         while serde_json::to_vec(&text[start..end])
             .map_or(true, |value| value.len() > HISTORY_VALUE_BYTES)
@@ -5980,7 +5996,9 @@ async fn idle_job(cx: JobCx) -> Result<(), ModuleError> {
     let due = last + i64::from(config.close_after_days) * DAY;
     if ctx.now() >= due {
         let reason = ctx.t_in(ctx.locale, "tickets-idle-reason", &Args::new());
-        if let Closed::BusyUntil(until) = finish(ctx, channel, None, &reason, None).await? {
+        if let Closed::BusyUntil(until) | Closed::Continues(until) =
+            finish(ctx, channel, None, &reason, None).await?
+        {
             watch(ctx, channel, until).await?;
         }
     } else {
@@ -6024,7 +6042,7 @@ async fn close_request_timeout_job(cx: JobCx) -> Result<(), ModuleError> {
         "tickets-close-request-timeout-reason",
         &Args::new(),
     );
-    if let Closed::BusyUntil(until) =
+    if let Closed::BusyUntil(until) | Closed::Continues(until) =
         finish(ctx, channel, None, &reason, Some(job.request_id)).await?
     {
         watch_close_request_timeout(ctx, channel, job.request_id, job.expires_at, until).await?;
@@ -6045,6 +6063,16 @@ enum Closed {
     /// Somebody else is closing it; nothing was done, and the close may be tried at this time
     /// (Unix seconds).
     BusyUntil(i64),
+    /// The transcript is long and still being read; a job goes on with it and closes the ticket.
+    /// Should it not, the close may be tried again at this time (Unix seconds).
+    Continues(i64),
+}
+
+/// How far a close came with the record of its ticket.
+enum Prepared {
+    Ready(Box<TicketHistory>),
+    /// The transcript is not complete yet.
+    Later,
 }
 
 /// What taking a ticket for closing found.
@@ -6183,7 +6211,9 @@ async fn left_close_job(cx: JobCx) -> Result<(), ModuleError> {
         Err(error) => return Err(error.into()),
     }
     let reason = ctx.t_in(ctx.locale, "tickets-opener-left-reason", &Args::new());
-    if let Closed::BusyUntil(until) = finish(ctx, channel, None, &reason, None).await? {
+    if let Closed::BusyUntil(until) | Closed::Continues(until) =
+        finish(ctx, channel, None, &reason, None).await?
+    {
         close_left_later(ctx, channel, until).await?;
     }
     Ok(())
@@ -6191,6 +6221,8 @@ async fn left_close_job(cx: JobCx) -> Result<(), ModuleError> {
 
 /// How long a close that began is waited for before another may take over.
 const CLOSING_WAIT: i64 = 300;
+/// How long a close whose transcript is still being read waits before it goes on.
+const CLOSING_NEXT_RUN: i64 = 2;
 
 fn closing_key(channel: ChannelId) -> String {
     format!("closing:{}", channel.get())
@@ -6208,6 +6240,8 @@ async fn watch_closing(
                 channel: closing.channel.get(),
                 number: closing.ticket.number,
                 attempt: closing.attempt,
+                closer: closing.closer.map(twilight_model::id::Id::get),
+                reason: closing.reason.to_owned(),
             },
         )
         .map_err(|error| stored(&error))?
@@ -6215,6 +6249,35 @@ async fn watch_closing(
         .at(at)
         .await
         .map_err(|error| stored(&error))
+}
+
+/// Goes on with a close whose transcript was too long for the run that started it.
+async fn continue_closing(
+    ctx: &EventContext,
+    channel: ChannelId,
+    ticket: &Ticket,
+    job: &ClosingJob,
+    previous: Option<TicketHistory>,
+) -> Result<(), ModuleError> {
+    let config: Config = ctx.parse_config()?;
+    let config = config.for_ticket(ticket);
+    let closing = CloseAttempt {
+        channel,
+        ticket,
+        config: &config,
+        closer: job.closer.and_then(UserId::new_checked),
+        reason: &job.reason,
+        attempt: job.attempt,
+    };
+    if !renew_close_lease(ctx, &closing).await? {
+        return Ok(());
+    }
+    match prepare_history(ctx, &closing, previous).await? {
+        Prepared::Ready(history) => complete_history_close(ctx, &closing, &history, true)
+            .await
+            .map(drop),
+        Prepared::Later => watch_closing(ctx, &closing, ctx.now() + CLOSING_NEXT_RUN).await,
+    }
 }
 
 async fn closing_job(cx: JobCx) -> Result<(), ModuleError> {
@@ -6233,12 +6296,19 @@ async fn closing_job(cx: JobCx) -> Result<(), ModuleError> {
         return Ok(());
     }
     let key = history_key(job.number, channel);
-    let history: TicketHistory = ctx
+    let history: Option<TicketHistory> = ctx
         .store()
         .get(&key)
         .await
-        .map_err(|error| stored(&error))?
-        .ok_or_else(|| ModuleError::other("ticket history is missing"))?;
+        .map_err(|error| stored(&error))?;
+    let recorded = history.as_ref().is_some_and(|history| {
+        history.attempt == job.attempt
+            && (history.status == HistoryStatus::Closed || history.log_copy_sent)
+    });
+    if !recorded && ticket.close_generation == job.attempt && ticket.closing.is_some() {
+        return Box::pin(continue_closing(ctx, channel, &ticket, &job, history)).await;
+    }
+    let history = history.ok_or_else(|| ModuleError::other("ticket history is missing"))?;
     if history.channel_id != job.channel || history.number != job.number {
         return Err(ModuleError::other(
             "ticket history does not match its closing job",
@@ -6474,7 +6544,7 @@ async fn save_history(
     let (text, transcript_truncated, transcript_messages, spans) =
         transcript.unwrap_or(("", false, 0, &[]));
     let expires_at = history_expires_at(ctx.now())?;
-    let pages = transcript_page_ranges(text);
+    let pages = transcript_page_ranges(text, spans);
     let transcript_pages =
         u32::try_from(pages.len()).map_err(|error| ModuleError::other(error.to_string()))?;
     let mut page_chars = Vec::with_capacity(pages.len());
@@ -7641,7 +7711,7 @@ async fn prepare_history(
     ctx: &EventContext,
     closing: &CloseAttempt<'_>,
     previous: Option<TicketHistory>,
-) -> Result<TicketHistory, ModuleError> {
+) -> Result<Prepared, ModuleError> {
     let key = history_key(closing.ticket.number, closing.channel);
     if let Some(mut history) = previous
         .as_ref()
@@ -7651,10 +7721,11 @@ async fn prepare_history(
         history.attempt = closing.attempt;
         store_history_record(ctx, &key, &history).await?;
         validate_history_archive(ctx, closing, &history).await?;
-        return Ok(history);
+        return Ok(Prepared::Ready(Box::new(history)));
     }
     let mut archive = match data::capture_transcript(ctx, closing.channel, closing.ticket).await {
-        Ok(archive) => archive,
+        Ok(Some(archive)) => archive,
+        Ok(None) => return Ok(Prepared::Later),
         Err(DiscordError::NotFound) => {
             let Some(mut history) =
                 previous.filter(|history| history.status == HistoryStatus::Closing)
@@ -7666,7 +7737,7 @@ async fn prepare_history(
             validate_history_archive(ctx, closing, &history).await?;
             history.log_copy_sent = true;
             store_history_record(ctx, &key, &history).await?;
-            return Ok(history);
+            return Ok(Prepared::Ready(Box::new(history)));
         }
         Err(error) => return Err(stored(&error)),
     };
@@ -7726,6 +7797,23 @@ async fn prepare_history(
         history.log_copy_message = match posted {
             Ok(Outcome::Message(message)) => Some(message.id.get()),
             Ok(_) => None,
+            // The log channel is gone, or the bot may not post there. That does not pass by itself,
+            // and the transcript is saved already: the ticket closes without the copy.
+            Err(
+                error @ (DiscordError::NotFound
+                | DiscordError::Forbidden(_)
+                | DiscordError::CapabilityDenied(_)
+                | DiscordError::Invalid(_)),
+            ) => {
+                tracing::warn!(
+                    ?error,
+                    guild = %ctx.guild_id,
+                    channel = %log,
+                    "a ticket was closed without a copy in the log channel"
+                );
+                history.log_copy_channel = None;
+                None
+            }
             Err(error) => return Err(stored(&error)),
         };
         history.log_copy_sent = true;
@@ -7737,7 +7825,7 @@ async fn prepare_history(
     {
         discard_history_generation(ctx, old).await;
     }
-    Ok(history)
+    Ok(Prepared::Ready(Box::new(history)))
 }
 
 async fn update_exit_survey_archive(
@@ -8016,8 +8104,16 @@ async fn finish_with_guard(
     }) {
         return complete_history_close(ctx, &closing, history, false).await;
     }
-    let history = match prepare_history(ctx, &closing, previous).await {
-        Ok(history) => history,
+    let prepared = match prepare_history(ctx, &closing, previous).await {
+        Ok(Prepared::Ready(history)) => Ok(Some(history)),
+        Ok(Prepared::Later) => watch_closing(ctx, &closing, ctx.now() + CLOSING_NEXT_RUN)
+            .await
+            .map(|()| None),
+        Err(error) => Err(error),
+    };
+    let history = match prepared {
+        Ok(Some(history)) => history,
+        Ok(None) => return Ok(Closed::Continues(ctx.now() + CLOSING_WAIT)),
         Err(error) => {
             if closer.is_some() {
                 reopen(ctx, &closing).await;
@@ -8085,6 +8181,20 @@ async fn reopen(ctx: &EventContext, closing: &CloseAttempt<'_>) {
 }
 
 /// Whether `user` may close the ticket: whoever opened it, or the staff.
+/// Whether a ticket that just closed should have a copy in a log channel and has none, because the
+/// channel is gone or the bot may not post there.
+async fn log_copy_missing(ctx: &EventContext, channel: ChannelId, ticket: &Ticket) -> bool {
+    let wanted = ctx
+        .parse_config::<Config>()
+        .is_ok_and(|config| config.for_ticket(ticket).log().is_some());
+    wanted
+        && ctx
+            .store()
+            .get::<TicketHistory>(&history_key(ticket.number, channel))
+            .await
+            .is_ok_and(|history| history.is_some_and(|history| history.log_copy_channel.is_none()))
+}
+
 fn may_close(ticket: &Ticket, user: UserId, staff: bool) -> bool {
     staff || ticket.opener == user.get()
 }
@@ -8142,6 +8252,14 @@ async fn close_button(cx: ComponentCx) -> Result<(), UserError> {
             .await
     {
         tracing::warn!(?error, channel = %channel, "could not tell the ticket closer about the rating fallback");
+    }
+    if matches!(closed, Closed::Done | Closed::RatingDmUnconfirmed)
+        && log_copy_missing(ctx, channel, &ticket).await
+        && let Err(error) = cx
+            .reply_private_t("tickets-log-copy-missing", &Args::new())
+            .await
+    {
+        tracing::warn!(?error, channel = %channel, "could not tell the ticket closer about the log copy");
     }
     Ok(())
 }
@@ -8329,7 +8447,7 @@ async fn approve_request(
             }
             return Ok(());
         }
-        Closed::BusyUntil(_) => "tickets-closing",
+        Closed::BusyUntil(_) | Closed::Continues(_) => "tickets-closing",
         Closed::Unknown | Closed::RequestChanged => "tickets-close-request-stale",
     };
     close_request_followup(cx, channel, message).await;
@@ -8367,7 +8485,7 @@ async fn expire_close_request(
             }
             return Ok(());
         }
-        Closed::BusyUntil(_) => "tickets-closing",
+        Closed::BusyUntil(_) | Closed::Continues(_) => "tickets-closing",
         Closed::Unknown | Closed::RequestChanged => "tickets-close-request-stale",
     };
     close_request_followup(cx, channel, message).await;
@@ -8557,6 +8675,14 @@ async fn close_command(cx: CommandCx, args: Close) -> Result<(), UserError> {
             .await
     {
         tracing::warn!(?error, channel = %channel, "could not tell the ticket closer about the rating fallback");
+    }
+    if matches!(closed, Closed::Done | Closed::RatingDmUnconfirmed)
+        && log_copy_missing(ctx, channel, &ticket).await
+        && let Err(error) = cx
+            .reply_private_t("tickets-log-copy-missing", &Args::new())
+            .await
+    {
+        tracing::warn!(?error, channel = %channel, "could not tell the ticket closer about the log copy");
     }
     Ok(())
 }
@@ -11463,6 +11589,8 @@ mod close_flow_regression_tests {
             channel: HERE,
             number: 3,
             attempt: 1,
+            closer: None,
+            reason: String::new(),
         };
         assert!(closing_job_is_stale(&ticket, &job));
     }

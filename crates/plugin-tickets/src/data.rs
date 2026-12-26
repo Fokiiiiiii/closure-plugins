@@ -386,12 +386,175 @@ fn ticket_quote_for_user(
         .filter(|quote| quote.guild_id == guild_id && quote.author_id == user.get())
 }
 
+/// How many pages of messages one run of a close reads. A handler has a few seconds, and Discord
+/// limits these reads: a longer ticket is read over several runs.
+const TRANSCRIPT_PAGES_PER_RUN: usize = 15;
+/// How long one run of a close reads messages, well inside the time a handler has.
+const TRANSCRIPT_RUN_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a transcript that is not complete is remembered.
+const GATHERED_FOR: std::time::Duration = std::time::Duration::from_mins(15);
+/// How many transcripts that are not complete are remembered at once.
+const GATHERED_MAX: usize = 8;
+
+/// The messages read so far, newest first, and when they were put aside.
+type Gathered = (std::time::Instant, Vec<twilight_model::channel::Message>);
+
+static GATHERED: std::sync::Mutex<BTreeMap<(u64, u64), Gathered>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn gathered() -> std::sync::MutexGuard<'static, BTreeMap<(u64, u64), Gathered>> {
+    GATHERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The messages of a ticket while they are read. What was read is put aside when the run ends
+/// before the transcript is complete, also when the handler is stopped for taking too long, and
+/// the next run goes on from there.
+struct Gathering {
+    key: (u64, u64),
+    messages: Vec<twilight_model::channel::Message>,
+    keep: bool,
+}
+
+impl Gathering {
+    fn resume(key: (u64, u64)) -> Self {
+        let messages = gathered()
+            .remove(&key)
+            .filter(|(at, _)| at.elapsed() < GATHERED_FOR)
+            .map(|(_, messages)| messages)
+            .unwrap_or_default();
+        Self {
+            key,
+            messages,
+            keep: true,
+        }
+    }
+}
+
+impl Drop for Gathering {
+    fn drop(&mut self) {
+        if !self.keep || self.messages.is_empty() {
+            return;
+        }
+        let mut gathered = gathered();
+        gathered.retain(|_, (at, _)| at.elapsed() < GATHERED_FOR);
+        while gathered.len() >= GATHERED_MAX {
+            let Some(oldest) = gathered
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            gathered.remove(&oldest);
+        }
+        gathered.insert(
+            self.key,
+            (
+                std::time::Instant::now(),
+                std::mem::take(&mut self.messages),
+            ),
+        );
+    }
+}
+
+/// The messages of a ticket for its transcript, oldest first, and whether older ones were left
+/// out. `None` when this run read as much as it may: the next run goes on from there.
+async fn gather_messages(
+    ctx: &EventContext,
+    channel: ChannelId,
+) -> Result<Option<(Vec<twilight_model::channel::Message>, bool)>, DiscordError> {
+    let started = std::time::Instant::now();
+    let mut gathering = Gathering::resume((ctx.guild_id.get(), channel.get()));
+    let mut pages = 0;
+    // What was said since the last run comes first.
+    while let Some(newest) = gathering.messages.first().map(|message| message.id) {
+        let mut page = ctx
+            .api
+            .get_messages(
+                channel,
+                Some(MessageCursor::After(newest)),
+                TRANSCRIPT_PAGE_SIZE,
+            )
+            .await?;
+        pages += 1;
+        page.retain(|message| message.id > newest);
+        page.sort_unstable_by_key(|message| std::cmp::Reverse(message.id));
+        let full = page.len() == usize::from(TRANSCRIPT_PAGE_SIZE);
+        page.append(&mut gathering.messages);
+        gathering.messages = page;
+        if !full {
+            break;
+        }
+    }
+    let limit = TRANSCRIPT_PAGES * usize::from(TRANSCRIPT_PAGE_SIZE);
+    let cut = loop {
+        let cursor = gathering
+            .messages
+            .last()
+            .map(|message| MessageCursor::Before(message.id));
+        if gathering.messages.len() >= limit {
+            let older = ctx.api.get_messages(channel, cursor, 1).await?;
+            break transcript_is_incomplete(gathering.messages.len(), !older.is_empty());
+        }
+        if pages >= TRANSCRIPT_PAGES_PER_RUN || started.elapsed() >= TRANSCRIPT_RUN_TIME {
+            return Ok(None);
+        }
+        let page = ctx
+            .api
+            .get_messages(channel, cursor, TRANSCRIPT_PAGE_SIZE)
+            .await?;
+        pages += 1;
+        let full = page.len() == usize::from(TRANSCRIPT_PAGE_SIZE);
+        gathering.messages.extend(page);
+        if !full {
+            break false;
+        }
+    };
+    gathering.keep = false;
+    let mut messages = std::mem::take(&mut gathering.messages);
+    messages.reverse();
+    Ok(Some((messages, cut)))
+}
+
+/// What a transcript says of itself before its messages: that older ones are left out, and what
+/// becomes of the files.
+fn transcript_notes(
+    ctx: &EventContext,
+    ticket: &Ticket,
+    messages: &[twilight_model::channel::Message],
+    cut: bool,
+) -> String {
+    let mut text = String::new();
+    if cut {
+        text.push_str(&ctx.t_in(
+            ctx.locale,
+            "tickets-transcript-cut",
+            &Args::new().with("count", messages.len() as u64),
+        ));
+        text.push('\n');
+    }
+    // The channel goes with the ticket, and its files with the channel: only their links are kept.
+    if !ticket.thread
+        && messages
+            .iter()
+            .any(|message| !message.attachments.is_empty())
+    {
+        text.push_str(&ctx.t_in(ctx.locale, "tickets-transcript-files", &Args::new()));
+        text.push('\n');
+    }
+    text
+}
+
 pub(super) async fn capture_transcript(
     ctx: &EventContext,
     channel: ChannelId,
     ticket: &Ticket,
-) -> Result<TranscriptArchive, DiscordError> {
-    let (messages, cut) = ticket_messages(ctx, channel).await?;
+) -> Result<Option<TranscriptArchive>, DiscordError> {
+    let Some((messages, cut)) = gather_messages(ctx, channel).await? else {
+        return Ok(None);
+    };
     let mut text = String::new();
     let mut spans = Vec::new();
     let header_start = text.len();
@@ -414,14 +577,7 @@ pub(super) async fn capture_transcript(
         },
         rich: None,
     });
-    if cut {
-        text.push_str(&ctx.t_in(
-            ctx.locale,
-            "tickets-transcript-cut",
-            &Args::new().with("count", messages.len() as u64),
-        ));
-        text.push('\n');
-    }
+    text.push_str(&transcript_notes(ctx, ticket, &messages, cut));
     for message in &messages {
         let quote = message_quote_for_post(ticket, message.id.get(), ctx.guild_id.get());
         let (source_message_id, author_id, author_name, content, attached) =
@@ -480,12 +636,12 @@ pub(super) async fn capture_transcript(
             rich,
         });
     }
-    Ok(TranscriptArchive {
+    Ok(Some(TranscriptArchive {
         text,
         truncated: cut,
         messages,
         spans,
-    })
+    }))
 }
 
 fn transcript_rich_message(

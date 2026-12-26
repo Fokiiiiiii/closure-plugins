@@ -25,6 +25,10 @@ const EN: &str = include_str!("../locales/en.ftl");
 const JA: &str = include_str!("../locales/ja.ftl");
 const END: &str = "end";
 const MIN_SECONDS: i64 = 60;
+/// The longest a giveaway may run: 30 days, as `giveaway-bad-duration` says.
+const MAX_SECONDS: i64 = 30 * 86_400;
+/// How long the end of a giveaway belongs to whoever carries it out, before another may take over.
+const FINISH_LEASE: i64 = 60;
 /// The most winners of one giveaway. Its winners are kept in one stored value of 32 KiB: a winner
 /// id takes at most 22 bytes of JSON, and the rest of the value (a prize of 200 characters at
 /// most) under 2 KiB.
@@ -56,6 +60,9 @@ struct Giveaway {
     /// goes on from the first one that was not sent, and nobody is told twice.
     #[serde(default)]
     sent_messages: usize,
+    /// Until when somebody is drawing and telling the winners (Unix seconds).
+    #[serde(default)]
+    finishing_until: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -101,7 +108,7 @@ fn span(text: &str) -> Option<i64> {
         total = total.checked_add(number.checked_mul(unit)?)?;
         any = true;
     }
-    (digits.is_empty() && any && total >= MIN_SECONDS).then_some(total)
+    (digits.is_empty() && any && (MIN_SECONDS..=MAX_SECONDS).contains(&total)).then_some(total)
 }
 
 fn mentions(users: &[u64]) -> String {
@@ -149,6 +156,8 @@ enum Finish {
     Unknown,
     /// Ending one that is over already, or drawing again one that still runs.
     WrongState,
+    /// Somebody else is drawing and telling the winners at this moment.
+    Busy,
 }
 
 /// Ends the giveaway on `message` and draws its winners, or draws again when `redraw`.
@@ -175,17 +184,26 @@ async fn finish(
     if !proceed {
         return Ok(Finish::WrongState);
     }
-    if !redraw && !giveaway.ended {
-        // Whoever writes the end first draws: the one who loses the race finds it ended.
+    let mut revision = entry.revision;
+    if !redraw {
+        // One at a time draws and tells: a second end while the first is at it would tell the
+        // winners twice. The end that did not come to its end is taken up when its time is over.
+        if giveaway.finishing_until > ctx.now() {
+            return Ok(Finish::Busy);
+        }
         giveaway.ended = true;
-        match ctx
-            .store()
-            .replace(&key, &giveaway, Expect::Revision(entry.revision), None)
-            .await
-        {
-            Ok(_) => {}
-            Err(StorageError::Conflict) => return Ok(Finish::WrongState),
-            Err(error) => return Err(stored(&error)),
+        giveaway.finishing_until = ctx.now() + FINISH_LEASE;
+        revision = match save(ctx, &key, &giveaway, revision).await? {
+            Some(revision) => revision,
+            None => return Ok(Finish::Busy),
+        };
+    }
+    let entries = entries_of(message);
+    if redraw {
+        // Who won before does not win again. The winners of the first draw are normally out of
+        // the entries already; those of a giveaway from before that was so are taken out here.
+        for winner in giveaway.drawn.iter().flatten() {
+            leave(ctx, &entries, *winner).await?;
         }
     }
     let winners = if let (Some(drawn), false) = (&giveaway.drawn, redraw) {
@@ -193,15 +211,15 @@ async fn finish(
     } else {
         let winners = ctx
             .store()
-            .set_sample(&entries_of(message), giveaway.winners as usize)
+            .set_sample(&entries, giveaway.winners as usize)
             .await
             .map_err(|e| stored(&e))?;
         if !redraw {
             giveaway.drawn = Some(winners.clone());
-            ctx.store()
-                .set(&key, &giveaway)
-                .await
-                .map_err(|e| stored(&e))?;
+            revision = match save(ctx, &key, &giveaway, revision).await? {
+                Some(revision) => revision,
+                None => return Ok(Finish::Busy),
+            };
         }
         winners
     };
@@ -242,7 +260,7 @@ async fn finish(
         }
     }
     if winners.is_empty() {
-        mark_announced(ctx, &key, &mut giveaway, redraw).await?;
+        mark_announced(ctx, &key, &mut giveaway, revision, redraw).await?;
         return Ok(Finish::NoEntries);
     }
     let words = if redraw {
@@ -287,17 +305,24 @@ async fn finish(
             // winners, from this message on.
             if !redraw {
                 giveaway.sent_messages = at;
-                ctx.store()
-                    .set(&key, &giveaway)
-                    .await
-                    .map_err(|e| stored(&e))?;
-                return Err(ModuleError::other(
-                    "the winners of a giveaway were not told",
-                ));
+                giveaway.finishing_until = 0;
+                save(ctx, &key, &giveaway, revision).await?;
+            }
+            return Err(ModuleError::other(
+                "the winners of a giveaway were not told",
+            ));
+        }
+        for winner in names {
+            // They were told already: failing here would only tell them again.
+            if let Err(error) = leave(ctx, &entries, *winner).await {
+                tracing::warn!(
+                    ?error,
+                    "a winner of a giveaway could not be taken out of it"
+                );
             }
         }
     }
-    mark_announced(ctx, &key, &mut giveaway, redraw).await?;
+    mark_announced(ctx, &key, &mut giveaway, revision, redraw).await?;
     Ok(Finish::Drawn)
 }
 
@@ -305,13 +330,43 @@ async fn mark_announced(
     ctx: &EventContext,
     key: &str,
     giveaway: &mut Giveaway,
+    revision: i64,
     redraw: bool,
 ) -> Result<(), ModuleError> {
     if redraw {
         return Ok(());
     }
     giveaway.announced = true;
-    ctx.store().set(key, giveaway).await.map_err(|e| stored(&e))
+    giveaway.finishing_until = 0;
+    save(ctx, key, giveaway, revision).await.map(drop)
+}
+
+/// Saves a giveaway over the revision it was read at: the new revision, or `None` when somebody
+/// else changed it since.
+async fn save(
+    ctx: &EventContext,
+    key: &str,
+    giveaway: &Giveaway,
+    revision: i64,
+) -> Result<Option<i64>, ModuleError> {
+    match ctx
+        .store()
+        .replace(key, giveaway, Expect::Revision(revision), None)
+        .await
+    {
+        Ok(revision) => Ok(Some(revision)),
+        Err(StorageError::Conflict) => Ok(None),
+        Err(error) => Err(stored(&error)),
+    }
+}
+
+/// Takes a winner out of the entries, so that a new draw does not pick them again.
+async fn leave(ctx: &EventContext, entries: &str, winner: u64) -> Result<(), ModuleError> {
+    ctx.store()
+        .set_remove(entries, winner)
+        .await
+        .map(drop)
+        .map_err(|e| stored(&e))
 }
 
 #[derive(CommandArgs)]
@@ -365,6 +420,7 @@ async fn start(cx: CommandCx, args: Start) -> Result<(), UserError> {
         announced: false,
         drawn: None,
         sent_messages: 0,
+        finishing_until: 0,
     };
     let text = ctx.t_in(
         ctx.locale,
@@ -392,17 +448,28 @@ async fn start(cx: CommandCx, args: Start) -> Result<(), UserError> {
         return Err(UserError::message("giveaway-failed"));
     };
     let id = message.id;
-    ctx.store()
-        .set(&giveaway_key(id), &giveaway)
-        .await
-        .map_err(|e| failed(&e))?;
-    cx.scheduler()
-        .job(END, &EndJob { message: id.get() })
-        .map_err(|e| failed(&e))?
-        .key(&format!("end-{id}"))
-        .at(giveaway.ends)
-        .await
-        .map_err(|e| failed(&e))?;
+    if let Err(error) = keep(&cx, id, &giveaway).await {
+        // Without its record and its end this is a button that leads nowhere: take it back.
+        let _ = ctx.store().delete(&giveaway_key(id)).await;
+        let text = cx.t("giveaway-failed", &Args::new());
+        let taken_back = ctx
+            .api
+            .execute(Action::PostMessage {
+                channel_id: channel,
+                message_id: Some(id),
+                reply_to: None,
+                content: None,
+                embeds: vec![embed_of(&giveaway.prize, text).map_err(|e| failed(&e))?],
+                components: Vec::new(),
+                files: Vec::new(),
+                silent: false,
+            })
+            .await;
+        if let Err(error) = taken_back {
+            tracing::warn!(?error, "a giveaway that did not start still has its button");
+        }
+        return Err(error);
+    }
     let link = format!(
         "https://discord.com/channels/{}/{}/{id}",
         cx.guild_id(),
@@ -412,11 +479,31 @@ async fn start(cx: CommandCx, args: Start) -> Result<(), UserError> {
         .await
 }
 
+/// Records a giveaway that was posted, and schedules its end.
+async fn keep(cx: &CommandCx, id: MessageId, giveaway: &Giveaway) -> Result<(), UserError> {
+    cx.ctx()
+        .store()
+        .set(&giveaway_key(id), giveaway)
+        .await
+        .map_err(|e| failed(&e))?;
+    cx.scheduler()
+        .job(END, &EndJob { message: id.get() })
+        .map_err(|e| failed(&e))?
+        .key(&format!("end-{id}"))
+        .at(giveaway.ends)
+        .await
+        .map_err(|e| failed(&e))
+}
+
 async fn end_job(cx: JobCx) -> Result<(), ModuleError> {
     let job: EndJob = cx.payload()?;
-    finish(cx.ctx(), MessageId::new(job.message), false)
-        .await
-        .map(drop)
+    match finish(cx.ctx(), MessageId::new(job.message), false).await? {
+        // Tried again later, in case the one who is at it does not finish.
+        Finish::Busy => Err(ModuleError::other(
+            "the giveaway is being ended by somebody else",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn message_of(args: &OfMessage) -> Option<MessageId> {
@@ -438,7 +525,7 @@ async fn end_now(cx: CommandCx, args: OfMessage) -> Result<(), UserError> {
     let key = match outcome {
         Finish::Drawn | Finish::NoEntries => "giveaway-ended",
         Finish::Unknown => "giveaway-not-found",
-        Finish::WrongState => "giveaway-over",
+        Finish::WrongState | Finish::Busy => "giveaway-over",
     };
     cx.reply_private_t(key, &Args::new()).await
 }
@@ -454,7 +541,7 @@ async fn reroll(cx: CommandCx, args: OfMessage) -> Result<(), UserError> {
         Finish::Drawn => "giveaway-ended",
         Finish::NoEntries => "giveaway-no-entries",
         Finish::Unknown => "giveaway-not-found",
-        Finish::WrongState => "giveaway-not-over",
+        Finish::WrongState | Finish::Busy => "giveaway-not-over",
     };
     cx.reply_private_t(key, &Args::new()).await
 }

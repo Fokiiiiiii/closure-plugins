@@ -78,7 +78,18 @@ fn a_time_is_minutes_hours_and_days_from_a_minute_up() {
     assert_eq!(span("2h"), Some(7200));
     assert_eq!(span("1d"), Some(86_400));
     assert_eq!(span("1h30m"), Some(5400));
-    for bad in ["", "m", "30", "30s", "0m", "ab", "1h x"] {
+    assert_eq!(span("30d"), Some(30 * 86_400));
+    for bad in [
+        "",
+        "m",
+        "30",
+        "30s",
+        "0m",
+        "ab",
+        "1h x",
+        "30d1m",
+        "36500000d",
+    ] {
         assert_eq!(span(bad), None, "{bad}");
     }
 }
@@ -126,6 +137,7 @@ async fn the_button_enters_and_a_second_press_leaves() {
         announced: false,
         drawn: None,
         sent_messages: 0,
+        finishing_until: 0,
     };
     harness.store().set("g:900", &record).await.unwrap();
     let click = |user: u64| Click::new("giveaway:join:*").user(user);
@@ -273,12 +285,15 @@ async fn nobody_entering_is_said_and_a_giveaway_can_be_ended_and_redrawn_by_hand
     let early = second.invoke(of_message("reroll", 1)).await.unwrap();
     assert!(announced(&second).is_empty(), "{early:?}");
     enter(&second, 1, 70).await;
+    enter(&second, 1, 71).await;
     second.invoke(of_message("end", 1)).await.unwrap();
     assert_eq!(announced(&second).len(), 1);
     second.invoke(of_message("reroll", 1)).await.unwrap();
     let told = announced(&second);
     assert_eq!(told.len(), 2);
-    assert_eq!(told[1].1, [70]);
+    let mut won = [told[0].1[0], told[1].1[0]];
+    won.sort_unstable();
+    assert_eq!(won, [70, 71]);
     let unknown = second.invoke(of_message("end", 12345)).await.unwrap();
     assert!(!unknown.is_empty());
 }
@@ -351,6 +366,7 @@ async fn the_shown_count_is_the_entries_even_when_a_kept_counter_has_drifted() {
         announced: false,
         drawn: None,
         sent_messages: 0,
+        finishing_until: 0,
     };
     harness.store().set("g:900", &record).await.unwrap();
     harness.store().score_add("n-900", 0_u64, 99).await.unwrap();
@@ -376,6 +392,7 @@ async fn joining_writes_no_counter_beside_the_entries() {
         announced: false,
         drawn: None,
         sent_messages: 0,
+        finishing_until: 0,
     };
     harness.store().set("g:900", &record).await.unwrap();
     enter(&harness, 900, 70).await;
@@ -386,4 +403,84 @@ async fn joining_writes_no_counter_beside_the_entries() {
         .unwrap();
     assert!(joined[0].content.contains('3'), "{joined:?}");
     assert_eq!(harness.store().score("n-900", 0_u64).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn two_ends_at_once_tell_the_winners_once() {
+    let harness = harness();
+    harness.invoke(start("p", "30m")).await.unwrap();
+    for user in 1000..1020 {
+        enter(&harness, 1, user).await;
+    }
+    let (first, second) = tokio::join!(
+        harness.invoke(of_message("end", 1)),
+        harness.invoke(of_message("end", 1))
+    );
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(announced(&harness).len(), 1, "{:?}", announced(&harness));
+}
+
+#[tokio::test]
+async fn an_end_that_was_cut_short_is_taken_up_by_the_job() {
+    let harness = harness();
+    harness.invoke(start("p", "30m")).await.unwrap();
+    enter(&harness, 1, 1000).await;
+    let mut cut: Giveaway = harness.store().get("g:1").await.unwrap().unwrap();
+    harness.advance(Duration::from_secs(1801));
+    cut.ended = true;
+    cut.drawn = Some(vec![1000]);
+    cut.finishing_until = harness.context().now() + 60;
+    harness.store().set("g:1", &cut).await.unwrap();
+    let ran = harness.run_due_jobs().await;
+    assert!(ran.iter().any(Result::is_err), "it is tried again: {ran:?}");
+    assert!(announced(&harness).is_empty());
+    harness.advance(Duration::from_secs(61));
+    harness.invoke(of_message("end", 1)).await.unwrap();
+    assert_eq!(announced(&harness)[0].1, vec![1000]);
+}
+
+#[tokio::test]
+async fn a_giveaway_that_could_not_be_kept_loses_its_button() {
+    let harness = harness();
+    harness.fail_store_writes_for("g:", closure_sdk::StorageError::QuotaExceeded { limit: 1 });
+    let _ = harness.invoke(start("p", "30m")).await;
+    let posts = posted(&harness);
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    let Action::PostMessage {
+        message_id,
+        components,
+        ..
+    } = &posts[1]
+    else {
+        unreachable!()
+    };
+    assert!(message_id.is_some());
+    assert!(components.is_empty());
+    assert_eq!(harness.jobs(), 0);
+}
+
+#[tokio::test]
+async fn a_new_draw_leaves_out_who_won_before_and_a_draw_nobody_heard_of_is_an_error() {
+    let harness = harness();
+    harness.invoke(start("p", "30m")).await.unwrap();
+    for user in [1000, 1001, 1002] {
+        enter(&harness, 1, user).await;
+    }
+    harness.invoke(of_message("end", 1)).await.unwrap();
+    harness
+        .api()
+        .fail_nth(1, closure_core::error::DiscordError::Forbidden("no".into()));
+    assert!(harness.invoke(of_message("reroll", 1)).await.is_err());
+    harness.invoke(of_message("reroll", 1)).await.unwrap();
+    harness.invoke(of_message("reroll", 1)).await.unwrap();
+    let mut won: Vec<u64> = announced(&harness)
+        .into_iter()
+        .flat_map(|(_, users)| users)
+        .collect();
+    won.sort_unstable();
+    assert_eq!(won, vec![1000, 1001, 1002]);
+    let before = announced(&harness).len();
+    harness.invoke(of_message("reroll", 1)).await.unwrap();
+    assert_eq!(announced(&harness).len(), before, "nobody is left to draw");
 }

@@ -49,7 +49,15 @@ fn item(node: Node) -> Option<Item> {
         .or_else(|| child_text(node, "id"))
         .unwrap_or_else(|| url.clone());
     let title = child_text(node, "title").unwrap_or_default();
-    Some(Item { id, title, url })
+    let published = child_text(node, "published")
+        .or_else(|| child_text(node, "pubDate"))
+        .and_then(|text| unix_time(&text));
+    Some(Item {
+        id,
+        title,
+        url,
+        published,
+    })
 }
 
 /// The text of an RSS `link`, or the `href` of an Atom `link` that is the alternate one or has no
@@ -74,6 +82,19 @@ fn web_link(url: &str) -> Option<String> {
             .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
     });
     web.then(|| url.to_owned())
+}
+
+/// The time as Atom (RFC 3339) or RSS (RFC 2822) writes it.
+pub(crate) fn unix_time(text: &str) -> Option<i64> {
+    let text = text.trim();
+    text.parse::<jiff::Timestamp>()
+        .ok()
+        .or_else(|| {
+            jiff::fmt::rfc2822::parse(text)
+                .ok()
+                .map(|time| time.timestamp())
+        })
+        .map(jiff::Timestamp::as_second)
 }
 
 fn child_text(node: Node, name: &str) -> Option<String> {
@@ -137,5 +158,15 @@ mod tests {
         let mut body = b"<rss>".to_vec();
         body.resize(MAX_FEED_BYTES + 1, b' ');
         assert!(parse(&body).is_err());
+    }
+
+    #[test]
+    fn the_time_of_an_item_is_read_as_atom_and_as_rss_write_it() {
+        assert_eq!(unix_time("2026-11-17T10:00:00+00:00"), Some(1_794_909_600));
+        assert_eq!(
+            unix_time("Tue, 17 Nov 2026 10:00:00 GMT"),
+            Some(1_794_909_600)
+        );
+        assert_eq!(unix_time("yesterday"), None);
     }
 }

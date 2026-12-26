@@ -10,7 +10,7 @@ pub mod rules;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use closure_core::action::{Action, MentionPolicy, Reason};
+use closure_core::action::{Action, MentionPolicy, Outcome, Reason};
 use closure_core::error::ModuleError;
 use closure_core::event::{ChannelId, Event, EventKind, RoleId, UserId};
 use closure_core::module::EventContext;
@@ -120,15 +120,18 @@ fn snowflake(text: &str) -> Option<u64> {
 }
 
 impl Config {
-    fn ignores(&self, channel: ChannelId) -> bool {
-        self.ignored_channels
-            .iter()
-            .any(|c| snowflake(c) == Some(channel.get()))
+    fn ignores(&self, place: Place) -> bool {
+        self.ignored_channels.iter().any(|c| place.is(snowflake(c)))
     }
 
-    /// What the experience of `roles` in `channel` is worth, in percent: the best of the roles,
-    /// then the channel's on top.
-    fn percent(&self, roles: &[RoleId], channel: ChannelId) -> u64 {
+    /// Whether some setting depends on the channel, so that the channel of a thread matters.
+    fn looks_at_channels(&self) -> bool {
+        !self.ignored_channels.is_empty() || !self.channel_multipliers.is_empty()
+    }
+
+    /// What the experience of `roles` in `place` is worth, in percent: the best of the roles,
+    /// then the channel's on top. A thread that has no percentage has that of its channel.
+    fn percent(&self, roles: &[RoleId], place: Place) -> u64 {
         let by_role = self
             .role_multipliers
             .iter()
@@ -139,7 +142,12 @@ impl Config {
         let by_channel = self
             .channel_multipliers
             .iter()
-            .find(|m| snowflake(&m.channel) == Some(channel.get()))
+            .find(|m| snowflake(&m.channel) == Some(place.channel.get()))
+            .or_else(|| {
+                self.channel_multipliers
+                    .iter()
+                    .find(|m| place.is(snowflake(&m.channel)))
+            })
             .map_or(100, |m| u64::from(m.percent));
         by_role * by_channel / 100
     }
@@ -149,6 +157,67 @@ impl Config {
             .as_deref()
             .and_then(snowflake)
             .map(ChannelId::new)
+    }
+}
+
+/// Where something was said: a channel, or a thread and the channel it is in.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    channel: ChannelId,
+    parent: Option<ChannelId>,
+}
+
+impl Place {
+    fn is(self, id: Option<u64>) -> bool {
+        id == Some(self.channel.get()) || (id.is_some() && id == self.parent.map(ChannelId::get))
+    }
+}
+
+/// The channel each thread is in, as Discord answered it: a thread never moves. `None` is a
+/// channel that is not a thread.
+#[derive(Debug, Default)]
+struct Parents(Mutex<HashMap<u64, Option<ChannelId>>>);
+
+/// How many channels the parents are remembered for.
+const MAX_PARENTS: usize = 50_000;
+
+impl Parents {
+    /// The place `channel` is. Discord is asked once per channel, and only when a setting depends
+    /// on it; when it does not answer, the channel is taken for one of its own this time.
+    async fn place(&self, ctx: &EventContext, config: &Config, channel: ChannelId) -> Place {
+        let alone = Place {
+            channel,
+            parent: None,
+        };
+        if !config.looks_at_channels() {
+            return alone;
+        }
+        let known = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&channel.get())
+            .copied();
+        if let Some(parent) = known {
+            return Place { channel, parent };
+        }
+        let found = ctx
+            .api
+            .execute(Action::GetChannel {
+                channel_id: channel,
+            })
+            .await;
+        let Ok(Outcome::Channel(found)) = found else {
+            tracing::debug!(%channel, "the channel of a message is not known");
+            return alone;
+        };
+        let parent = found.kind.is_thread().then_some(found.parent_id).flatten();
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if known.len() >= MAX_PARENTS {
+            known.clear();
+        }
+        known.insert(channel.get(), parent);
+        Place { channel, parent }
     }
 }
 
@@ -427,6 +496,7 @@ async fn count_voice(
 
 async fn on_message(
     cooldowns: Arc<Cooldowns>,
+    parents: Arc<Parents>,
     ctx: EventContext,
     event: Event,
 ) -> Result<Flow, ModuleError> {
@@ -437,7 +507,8 @@ async fn on_message(
         return Ok(Flow::Continue);
     }
     let config: Config = ctx.parse_config()?;
-    if config.ignores(message.channel_id) {
+    let place = parents.place(&ctx, &config, message.channel_id).await;
+    if config.ignores(place) {
         return Ok(Flow::Continue);
     }
     let wait = i64::from(config.cooldown_seconds);
@@ -448,7 +519,7 @@ async fn on_message(
     let high = u64::from(config.xp_per_message_max.unwrap_or(config.xp_per_message)).max(low);
     // The id of the message stands for the dice: as good as random, and nothing to keep.
     let rolled = low + message.id.get() % (high - low + 1);
-    let gain = rolled * config.percent(&message.author_roles, message.channel_id) / 100;
+    let gain = rolled * config.percent(&message.author_roles, place) / 100;
     award(
         &ctx,
         &config,
@@ -479,8 +550,13 @@ async fn settle(
         .score_put(SINCE, user.get(), 0)
         .await
         .map_err(|e| stored(&e))?;
+    // A voice channel is never in a thread.
+    let place = Place {
+        channel,
+        parent: None,
+    };
     let minutes = ((ctx.now() - since) / 60).clamp(0, MAX_VOICE_MINUTES);
-    if config.voice_xp_per_minute == 0 || minutes == 0 || config.ignores(channel) {
+    if config.voice_xp_per_minute == 0 || minutes == 0 || config.ignores(place) {
         return Ok(());
     }
     // The roles are asked for only when they make a difference.
@@ -497,7 +573,7 @@ async fn settle(
     };
     let gain = minutes.unsigned_abs()
         * u64::from(config.voice_xp_per_minute)
-        * config.percent(&roles, channel)
+        * config.percent(&roles, place)
         / 100;
     award(ctx, config, user, gain, None).await?;
     count_voice(ctx, config, user, gain).await
@@ -758,6 +834,7 @@ async fn xp_reset(cx: CommandCx, args: OneUser) -> Result<(), UserError> {
 )]
 pub fn builder() -> Result<ModuleBuilder, CoreError> {
     let cooldowns = Arc::new(Cooldowns::default());
+    let parents = Arc::new(Parents::default());
     let snowflake = json!({"type": "string", "pattern": "^[0-9]{1,20}$"});
     let schema = json!({
         "type": "object",
@@ -917,7 +994,9 @@ pub fn builder() -> Result<ModuleBuilder, CoreError> {
             )
             .on(
                 Subscription::new(EventKind::MessageCreated),
-                move |ctx, event| on_message(Arc::clone(&cooldowns), ctx, event),
+                move |ctx, event| {
+                    on_message(Arc::clone(&cooldowns), Arc::clone(&parents), ctx, event)
+                },
             )
             .on(Subscription::new(EventKind::VoiceStateChanged), on_voice)
             .catalogs(closure_sdk::catalogs!()),

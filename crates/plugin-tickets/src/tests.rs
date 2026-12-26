@@ -600,6 +600,8 @@ async fn stage_closing_recovery(harness: &Harness) -> TicketHistory {
                 channel: HERE,
                 number: history.number,
                 attempt: history.attempt,
+                closer: None,
+                reason: String::new(),
             },
         )
         .unwrap()
@@ -5213,7 +5215,7 @@ fn transcript_pages_preserve_text_and_fit_the_storage_value_limit() {
         "日本語😀".repeat(HISTORY_PAGE_BYTES),
         "\u{0001}".repeat(HISTORY_PAGE_BYTES)
     );
-    let pages = transcript_page_ranges(&text);
+    let pages = transcript_page_ranges(&text, &[]);
     assert!(pages.len() > 2);
     let mut rebuilt = String::new();
     for (start, end) in &pages {
@@ -7900,4 +7902,104 @@ async fn a_thread_whose_id_cannot_be_saved_is_deleted_and_its_reservation_stays_
     assert!(reservation.api_started);
     assert_eq!(reservation.channel, None);
     assert_eq!(reservation.released_at, None);
+}
+
+#[tokio::test]
+async fn a_log_channel_that_is_gone_does_not_keep_a_ticket_open() {
+    let harness = harness();
+    seed_ticket(&harness, HERE, MEMBER).await;
+    // The answer to the command and the read of the messages come before the copy in the log.
+    harness
+        .api()
+        .fail_nth(3, closure_core::error::DiscordError::NotFound);
+    let replies = harness
+        .invoke(Invocation::new("ticket").subcommand("close").user(MEMBER))
+        .await
+        .unwrap();
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.content.contains("log channel")),
+        "{replies:?}"
+    );
+    let ticket: Option<Ticket> = harness
+        .store()
+        .get(&format!("ticket:{HERE}"))
+        .await
+        .unwrap();
+    assert!(ticket.is_none());
+    assert!(deleted(&harness).contains(&HERE));
+    let history: TicketHistory = harness
+        .store()
+        .get(&history_key(3, Id::new(HERE)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.status, HistoryStatus::Closed);
+    assert!(history.transcript_pages > 0);
+    assert_eq!(history.log_copy_channel, None);
+}
+
+#[tokio::test]
+async fn a_busy_discord_still_keeps_the_ticket_until_its_copy_is_posted() {
+    let harness = harness();
+    seed_ticket(&harness, HERE, MEMBER).await;
+    harness.api().fail_nth(
+        3,
+        closure_core::error::DiscordError::Transient("busy".into()),
+    );
+    let _ = harness
+        .invoke(Invocation::new("ticket").subcommand("close").user(MEMBER))
+        .await;
+    let ticket: Option<Ticket> = harness
+        .store()
+        .get(&format!("ticket:{HERE}"))
+        .await
+        .unwrap();
+    assert!(ticket.is_some_and(|ticket| ticket.is_open()));
+}
+
+#[tokio::test]
+async fn a_long_ticket_is_read_over_several_runs_and_then_closed_with_all_of_it() {
+    let harness = harness();
+    seed_ticket(&harness, HERE, MEMBER).await;
+    for id in 1..=3_250_u64 {
+        harness
+            .api()
+            .add_channel_message(Id::new(HERE), 1_000_000 + id);
+    }
+    let reads = |harness: &Harness| {
+        harness
+            .actions()
+            .iter()
+            .filter(|action| matches!(action, Action::GetMessages { .. }))
+            .count()
+    };
+    harness
+        .invoke(Invocation::new("ticket").subcommand("close").user(MEMBER))
+        .await
+        .unwrap();
+    assert_eq!(reads(&harness), 15, "one run reads a part of it");
+    assert!(deleted(&harness).is_empty());
+    // Somebody still writes before the next run.
+    harness.api().add_channel_message(Id::new(HERE), 2_000_000);
+    for _ in 0..4 {
+        harness.advance(Duration::from_secs(3));
+        let ran = harness.run_due_jobs().await;
+        assert!(ran.iter().all(Result::is_ok), "{ran:?}");
+    }
+    assert!(reads(&harness) <= 40, "{}", reads(&harness));
+    assert_eq!(deleted(&harness), vec![HERE]);
+    let history: TicketHistory = harness
+        .store()
+        .get(&history_key(3, Id::new(HERE)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.status, HistoryStatus::Closed);
+    assert_eq!(history.transcript_messages, 3_251);
+    assert!(!history.transcript_truncated);
+    assert_eq!(history.closer, Some(MEMBER));
+    let texts = transcripts(&harness);
+    assert_eq!(texts.len(), 1);
 }

@@ -54,7 +54,10 @@ pub async fn poll(feeds: Arc<Feeds>, cx: JobCx) -> Result<(), ModuleError> {
         subscription.last_seen = record_all(&items);
         return save(ctx, &key, entry.revision, &subscription).await;
     }
-    let fresh = unseen(&items, &subscription.last_seen);
+    let (fresh, old) = unseen(&items, &subscription.last_seen, subscription.created_at);
+    for item in old {
+        model::remember(&mut subscription.last_seen, item.id);
+    }
     let (now_posted, later) = fresh.split_at(fresh.len().min(POSTS_PER_RUN));
     for item in now_posted {
         match post_once(ctx, &subscription, &item.id, &item.url).await {
@@ -89,14 +92,25 @@ pub async fn poll(feeds: Arc<Feeds>, cx: JobCx) -> Result<(), ModuleError> {
     save(ctx, &key, entry.revision, &subscription).await
 }
 
-/// The items not seen yet, oldest first.
-fn unseen(items: &[Item], seen: &[String]) -> Vec<Item> {
-    items
+/// The items not dealt with yet, oldest first: the new ones, and the old ones that are not news.
+///
+/// A feed lists only its newest items. When one of them is deleted at the source, an item from
+/// before the subscription moves up into the list: it was published before the subscription was
+/// made, or stands below every item that was seen.
+fn unseen(items: &[Item], seen: &[String], since: i64) -> (Vec<Item>, Vec<Item>) {
+    let last_seen = items.iter().rposition(|item| seen.contains(&item.id));
+    let (old, fresh) = items
         .iter()
+        .enumerate()
         .rev()
-        .filter(|item| !seen.contains(&item.id))
-        .cloned()
-        .collect()
+        .filter(|(_, item)| !seen.contains(&item.id))
+        .partition::<Vec<_>, _>(|(at, item)| {
+            last_seen.is_some_and(|last| *at > last)
+                || item.published.is_some_and(|published| published < since)
+        });
+    let items =
+        |found: Vec<(usize, &Item)>| found.into_iter().map(|(_, item)| item.clone()).collect();
+    (items(fresh), items(old))
 }
 
 /// The ids of a feed, oldest first, the newest [`LAST_SEEN_MAX`] of them.

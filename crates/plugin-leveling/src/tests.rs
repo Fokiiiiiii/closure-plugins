@@ -485,3 +485,32 @@ async fn an_earlier_reward_stays_when_the_best_one_could_not_be_given() {
         "the member is not left with none"
     );
 }
+
+#[tokio::test]
+async fn a_thread_goes_by_the_settings_of_its_channel() {
+    let harness = harness(&json!({
+        "ignored_channels": ["6"], "cooldown_seconds": 0,
+        "channel_multipliers": [{"channel": "5", "percent": 200}],
+    }));
+    let thread = |id: u64, parent: u64| -> twilight_model::channel::Channel {
+        serde_json::from_value(json!({
+            "id": id.to_string(), "type": 11, "guild_id": "1", "name": "t",
+            "parent_id": parent.to_string(),
+        }))
+        .unwrap()
+    };
+    harness
+        .api()
+        .set_channels(Id::new(1), vec![thread(60, 6), thread(70, 5)]);
+    say(&harness, 50, 60).await;
+    assert_eq!(xp(&harness, 50).await, 0, "a thread of an ignored channel");
+    say(&harness, 50, 70).await;
+    say(&harness, 50, 70).await;
+    assert_eq!(xp(&harness, 50).await, 80, "twice what a message gives");
+    let asked = harness
+        .actions()
+        .iter()
+        .filter(|a| matches!(a, Action::GetChannel { .. }))
+        .count();
+    assert_eq!(asked, 2, "each channel is asked for once");
+}
